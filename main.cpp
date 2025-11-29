@@ -561,6 +561,7 @@ auto reg2stm(lexical_grammar& lg) {
 struct lex_buffer {
 	uint16_t count = 0;
 	std::array<int, 128> token;
+	std::array<size_t, 128> src_buffer_index;
 };
 void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 	ZoneScopedS(20);
@@ -582,10 +583,12 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 
 	int last_token_end = 0;
 	int next_state = current_state;
-	for(int i = 0; i < input_size; i++) [[likely]] {
-		current_state = next_state;
+	bool should_continue = true;
+	int i;
+	for(i = 0; should_continue & (i < input_size); i++) [[likely]] {
 		char c = input_base[i];
 		char cm = char_map[c];
+		ALEX_DEBUG_PRINTF("State: '%d' ", current_state);
 		ALEX_DEBUG_PRINTF("Input char: '%c'\n", c);
 		int index = base[current_state] + cm;
 		bool index_invalid = index < 0 | index >= T | (check[index] != current_state);
@@ -594,28 +597,28 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 			_default[current_state]
 		};
 		next_state = candidates[index_invalid];
+		dst.token[dst.count] = accepting[current_state];
+		dst.src_buffer_index[dst.count] = i;
+		bool is_trap_state = next_state == stm.trap_state;
 
-		ALEX_DEBUG_PRINTF("Transitioning from state %d to state %d on input '%c'\n", current_state, next_state, c);
-		if(next_state == stm.trap_state) {
-			ALEX_DEBUG_PRINTF("Reached trap state. Stopping.\n");
-			bool should_return = !accepting[current_state];
-			// push token even if we are not accepting
-			// in the rare case where a lexer errors occurs (lexing error := non-accepting state -> trap state)
-			// we just undo the last token
-			dst.token[dst.count++] = accepting[current_state];
-			last_token_end = i;
-			--i; // reprocess this character
-			next_state = stm.start_state;
-			if (should_return | (dst.count >= dst.token.max_size())) {
-				if (!accepting[current_state]) {
-					dst.count--; // remove last token as it is not accepting
-				}
-				return;
-			}
+		candidates[0] = next_state;
+		candidates[1] = stm.start_state;
+		next_state = candidates[is_trap_state];
+
+		bool push_token = bool(accepting[current_state]) & is_trap_state;
+		dst.count += push_token;
+		i -= push_token;
+		if (push_token) {
+			ALEX_DEBUG_PRINTF("pushing token\n");
 		}
+
+		should_continue = !(is_trap_state & !push_token & (dst.count < dst.token.max_size()));
+		current_state = next_state;
 	}
 	if (accepting[current_state]) {
-		dst.token[dst.count++] = accepting[current_state];
+		dst.token[dst.count] = accepting[current_state];
+		dst.src_buffer_index[dst.count] = i;
+		dst.count++;
 	}
 }
 int main() {
@@ -640,10 +643,16 @@ int main() {
 		auto stm = reg2stm(lg);
 
 		std::string input = "if then else    \t\t  \"here we go\"";
-		for (int i = 0; i < 100; ++i) {
+		for (int i = 0; i < 1; ++i) {
 			lex_buffer buf;
+			buf.count = 0;
 			process_stm(stm, input, buf);
 			printf("Processed %zu tokens\n", buf.count);
+			int prev_idx = 0;
+			for (int i = 0; i < buf.count; ++i) {
+				std::cout << "token " << i << ": " << std::string_view(input.data() + prev_idx, buf.src_buffer_index[i] - prev_idx) << std::endl;
+				prev_idx = buf.src_buffer_index[i];
+			}
 		}
 
 		printf("sizeof stm: %zu\n", stm.size());
