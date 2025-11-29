@@ -21,8 +21,12 @@ struct regex {
 };
 #define ALEX_DEBUG_PRINTF(...) printf(__VA_ARGS__)
 // comment to enable debug prints
+#ifdef NDEBUG
 #define ALEX_DEBUG_PRINTF(...)
+#endif
+
 regex parse_regex(const std::string& pattern) {
+	ZoneScoped;
 	int pos = 0;
 	auto helper = [&](auto& self) -> regex {
 		regex ret;
@@ -125,6 +129,7 @@ struct lexical_grammar {
 
 // Convert regex patterns in lexical grammar to state machine
 auto reg2stm(lexical_grammar& lg) {
+	ZoneScoped;
 	// step 1: build NFA from regex patterns
 	// root state == 0
 	using state_index = uint32_t;
@@ -413,14 +418,44 @@ auto reg2stm(lexical_grammar& lg) {
 	// state -> base, default
 	// base[state] + input -> next, check
 	struct compressed_transition {
-		int start_state = 0;
-		int trap_state = -1;
-		std::vector<int> base; // index to next/check
-		std::vector<int> _default; // value to use if check doesn't match
-		std::vector<bool> accepting; // is state accepting
-		std::vector<int> next; // next state to transition to from base + input
-		std::vector<int> check; // next is only valid if check matches current state
-		std::vector<int> char_map; // map input char to index in next/check
+		using offset_t = uint16_t;
+		using state_t = uint8_t;
+		using result_t = uint8_t;
+		state_t trap_state = 0; // stays 0
+		state_t start_state = 1;
+		std::vector<offset_t> _base; // index to next/check
+		std::vector<state_t> __default; // value to use if check doesn't match
+		std::vector<result_t> _accepting; // is state accepting
+		std::vector<state_t> _next; // next state to transition to from base + input
+		std::vector<state_t> _check; // next is only valid if check matches current state
+		std::array<uint8_t, 255> _char_map; // map input char to index in next/check
+		auto states() {
+			return _base.size();
+		}
+		auto transitions() {
+			return _next.size();
+		}
+		auto* base() {
+			return _base.data();
+		}
+		auto* _default() {
+			return __default.data();
+		}
+		auto* accepting() {
+			return _accepting.data();
+		}
+		auto* next() {
+			return _next.data();
+		}
+		auto* check() {
+			return _check.data();
+		}
+		uint8_t* char_map() {
+			return _char_map.data();
+		}
+		size_t size() {
+			return sizeof(compressed_transition) + _base.size() * sizeof(offset_t) + __default.size() * sizeof(state_t) + _accepting.size() * sizeof(result_t) + _next.size() * sizeof(state_t) + _check.size() * sizeof(state_t) + _char_map.size();
+		}
 	};
 	compressed_transition ct;
 	// calculate insertion order (states with more transitions first)
@@ -432,8 +467,8 @@ auto reg2stm(lexical_grammar& lg) {
 		return minimized_dfa_states[a].transitions.size() > minimized_dfa_states[b].transitions.size();
 	});
 	// calculate char map
-	ct.char_map.resize(128, -1);
-	std::set<char> all_chars;
+	memset(ct.char_map(), 255, 255);
+	std::set<uint8_t> all_chars;
 	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		size_t state_idx = insertion_order[i];
 		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
@@ -444,7 +479,7 @@ auto reg2stm(lexical_grammar& lg) {
 	std::vector<char> all_chars_vec(all_chars.begin(), all_chars.end());
 	std::ranges::sort(all_chars_vec);
 	for (char c : all_chars_vec) {
-		ct.char_map[c] = char_map_idx++;
+		ct.char_map()[c] = char_map_idx++;
 	}
 	/*for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		size_t state_idx = insertion_order[i];
@@ -454,47 +489,48 @@ auto reg2stm(lexical_grammar& lg) {
 			}
 		}
 	}*/
-	ct.base.resize(minimized_dfa_states.size(),-1);
-	ct._default.resize(minimized_dfa_states.size(),-1);
-	ct.accepting.resize(minimized_dfa_states.size(),-1);
+	ct._base.resize(minimized_dfa_states.size()+1,0);
+	ct.__default.resize(minimized_dfa_states.size()+1,0);
+	ct._accepting.resize(minimized_dfa_states.size()+1,0);
 	for(size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		size_t state_idx = insertion_order[i];
+		size_t table_state_idx = state_idx + 1; // first state is trap state
 		// get smallest and largest input char
-		char smallest_c = 127;
+		char smallest_c = 255;
 		char largest_c = 0;
 		if(minimized_dfa_states[state_idx].is_root) {
-			ct.start_state = state_idx;
+			ct.start_state = table_state_idx;
 		}
-		ct.accepting[state_idx] = minimized_dfa_states[state_idx].is_accepting;
+		ct._accepting[table_state_idx] = minimized_dfa_states[state_idx].is_accepting;
 		if (minimized_dfa_states[state_idx].transitions.empty()) {
-			ct.base[state_idx] = 0;
+			ct._base[table_state_idx] = 0;
 			continue;
 		}
 		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-			if (ct.char_map[c] < smallest_c) smallest_c = ct.char_map[c];
-			if (ct.char_map[c] > largest_c) largest_c = ct.char_map[c];
+			if (ct._char_map[c] < smallest_c) smallest_c = ct._char_map[c];
+			if (ct._char_map[c] > largest_c) largest_c = ct._char_map[c];
 		}
 		// brute force all possible bases to find one that fits
-		for (int base_candidate = -smallest_c; ; base_candidate++) {
+		for (int base_candidate = 0; ; base_candidate++) {
 			bool fits = true;
 			for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-				while(base_candidate + ct.char_map[c] >= (int)ct.next.size()) {
-					ct.next.push_back(-1); // invalid
-					ct.check.push_back(-1); // invalid
+				while(base_candidate + ct._char_map[c] >= (int)ct._next.size()) {
+					ct._next.push_back(0); // invalid
+					ct._check.push_back(0); // invalid
 				}
-				if (ct.check[base_candidate + ct.char_map[c]] != -1) {
+				if (ct._check[base_candidate + ct._char_map[c]] != 0) {
 					fits = false;
 					break;
 				}
 			}
 			if(fits) {
-				ct.base[state_idx] = base_candidate;
+				ct._base[table_state_idx] = base_candidate;
 				break;
 			}
 		}
 		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-			ct.next[ct.base[state_idx] + ct.char_map[c]] = minimized_dfa_states[state_idx].transitions[c];
-			ct.check[ct.base[state_idx] + ct.char_map[c]] = state_idx;
+			ct._next[ct._base[table_state_idx] + ct._char_map[c]] = minimized_dfa_states[state_idx].transitions[c]+1;
+			ct._check[ct._base[table_state_idx] + ct._char_map[c]] = table_state_idx;
 		}
 	}
 
@@ -503,60 +539,18 @@ auto reg2stm(lexical_grammar& lg) {
 	ALEX_DEBUG_PRINTF("Start State: %d\n", ct.start_state);
 	ALEX_DEBUG_PRINTF("Trap State: %d\n", ct.trap_state);
 	for(size_t i = 0; i < minimized_dfa_states.size(); i++) {
-		ALEX_DEBUG_PRINTF("State %zu: base=%d, default=%d, accepting=%s\n", i, ct.base[i], ct._default[i], ct.accepting[i] ? "true": "false");
+		ALEX_DEBUG_PRINTF("State %zu: base=%d, default=%d, accepting=%s\n", i, ct.base()[i], ct._default()[i], ct.accepting()[i] ? "true": "false");
 	}
-	for(size_t i = 0; i < ct.next.size(); i++) {
-		ALEX_DEBUG_PRINTF("Index %zu: next=%d, check=%d\n", i, ct.next[i], ct.check[i]);
+	for(size_t i = 0; i < ct._next.size(); i++) {
+		ALEX_DEBUG_PRINTF("Index %zu: next=%d, check=%d\n", i, ct.next()[i], ct.check()[i]);
 	}
-	for(size_t i = 0; i < ct.char_map.size(); i++) {
-		if (ct.char_map[i] == -1) continue;
-		ALEX_DEBUG_PRINTF("Char %c: mapped to %d\n", (char)i, ct.char_map[i]);
+	for(size_t i = 0; i < ct._char_map.size(); i++) {
+		if (ct._char_map[i] == 255) continue;
+		ALEX_DEBUG_PRINTF("Char %c: mapped to %d\n", (char)i, ct.char_map()[i]);
 	}
 
-	// step 7: create compact table so we only work with a single contiguos memory location
-	// improves potential cache-associativity problems and is better citizen for other processes running on the same core
-	struct stm_compact {
-		int start_state;
-		int trap_state;
-		std::vector<int> data;
-		int states;
-		int transitions;
 
-		int* base() {
-			return data.data();
-		}
-		int* _default() {
-			return data.data() + states;
-		}
-		int* accepting() {
-			return data.data() + states * 2;
-		}
-		int* next() {
-			return data.data() + states * 3;
-		}
-		int* check() {
-			return data.data() + states * 3 + transitions;
-		}
-		int* char_map() {
-			return data.data() + states * 3 + transitions*2;
-		}
-		size_t size() {
-			return 4 + 4 + data.size() * 4 + 4 + 4;
-		}
-	};
-	stm_compact compact;
-	compact.start_state = ct.start_state;
-	compact.trap_state = ct.trap_state;
-	compact.states = ct.base.size();
-	compact.transitions = ct.next.size();
-	compact.data.append_range(ct.base);
-	compact.data.append_range(ct._default);
-	compact.data.append_range(ct.accepting);
-	compact.data.append_range(ct.next);
-	compact.data.append_range(ct.check);
-	compact.data.append_range(ct.char_map);
-
-	return compact;
+	return ct;
 }
 struct lex_buffer {
 	uint16_t count = 0;
@@ -564,12 +558,11 @@ struct lex_buffer {
 	std::array<size_t, 128> src_buffer_index;
 };
 void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
-	ZoneScopedS(20);
+	ZoneScopedS(2);
 
-	int current_state = stm.start_state;
 
-	int S = stm.states;
-	int T = stm.transitions;
+	auto S = stm.states();
+	auto T = stm.transitions();
 
 	auto* base = stm.base();
 	auto* _default = stm._default();
@@ -581,25 +574,27 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 	const char* input_base = input.data();
 	size_t input_size = input.size();
 
-	int last_token_end = 0;
-	int next_state = current_state;
+	uint64_t last_token_end = 0;
+	using state_t = std::decay_t<decltype(stm)>::state_t;
+	state_t current_state = stm.start_state;
+	state_t next_state = current_state;
 	bool should_continue = true;
-	int i;
+	uint64_t i;
 	for(i = 0; should_continue & (i < input_size); i++) [[likely]] {
-		char c = input_base[i];
-		char cm = char_map[c];
+		uint8_t c = input_base[i];
+		uint8_t cm = char_map[c];
 		ALEX_DEBUG_PRINTF("State: '%d' ", current_state);
 		ALEX_DEBUG_PRINTF("Input char: '%c'\n", c);
-		int index = base[current_state] + cm;
-		bool index_invalid = index < 0 | index >= T | (check[index] != current_state);
-		std::array<int, 2> candidates = {
+		auto index = base[current_state] + cm;
+		bool index_invalid = index >= T | (check[index] != current_state);
+		state_t candidates[2] = {
 			next[index],
 			_default[current_state]
 		};
 		next_state = candidates[index_invalid];
 		dst.token[dst.count] = accepting[current_state];
 		dst.src_buffer_index[dst.count] = i;
-		bool is_trap_state = next_state == stm.trap_state;
+		bool is_trap_state = next_state == 0;
 
 		candidates[0] = next_state;
 		candidates[1] = stm.start_state;
@@ -643,10 +638,11 @@ int main() {
 		auto stm = reg2stm(lg);
 
 		std::string input = "if then else    \t\t  \"here we go\"";
-		for (int i = 0; i < 1; ++i) {
+		for (int i = 0; i < 1000; ++i) {
 			lex_buffer buf;
 			buf.count = 0;
 			process_stm(stm, input, buf);
+			continue;
 			printf("Processed %zu tokens\n", buf.count);
 			int prev_idx = 0;
 			for (int i = 0; i < buf.count; ++i) {
