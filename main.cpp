@@ -122,7 +122,7 @@ void print_regex(const regex& r, int indent = 0) {
 struct lexical_grammar {
 	struct rule {
 		regex regex_pattern;
-		std::string result_enum;
+		uint16_t token_type;
 	};
 	std::vector<rule> rules;
 };
@@ -139,7 +139,7 @@ auto reg2stm(lexical_grammar& lg) {
 	};
 	struct nfa_state {
 		std::vector<edge> edges;
-		bool is_accepting;
+		uint64_t is_accepting = 0;
 	};
 	std::vector<nfa_state> nfa_states; // stm graph
 	nfa_states.push_back({ {}, false }); // initial state
@@ -201,7 +201,7 @@ auto reg2stm(lexical_grammar& lg) {
 	};
 	for(lexical_grammar::rule& r : lg.rules) {
 		nfa_states.push_back({ {}, false });
-		nfa_states.push_back({ {}, true });
+		nfa_states.push_back({ {}, r.token_type });
 		state_index start_state = nfa_states.size() - 2;
 		state_index end_state = nfa_states.size() - 1;
 		nfa_states[0].edges.push_back({ start_state, 0 }); // epsilon transition from root to start
@@ -225,7 +225,7 @@ auto reg2stm(lexical_grammar& lg) {
 	std::set<dfa_state_set> dfa_states;
 	struct dfa_state {
 		std::map<char, dfa_state_set> transitions;
-		bool is_accepting=false;
+		uint64_t is_accepting=0;
 		bool is_root = false;
 	};
 	std::map<dfa_state_set, dfa_state> dfa_state_map;
@@ -262,7 +262,7 @@ auto reg2stm(lexical_grammar& lg) {
 		// check if current DFA state is accepting
 		for(state_index nfa_state_idx : curr_dfa_state) {
 			if(nfa_states[nfa_state_idx].is_accepting) {
-				dfa_state_map[curr_dfa_state].is_accepting = true;
+				dfa_state_map[curr_dfa_state].is_accepting = nfa_states[nfa_state_idx].is_accepting;
 				break;
 			}
 		}
@@ -310,7 +310,7 @@ auto reg2stm(lexical_grammar& lg) {
 	// step 3: reduce DFA states to unique indices
 	struct reduced_dfa_state {
 		std::map<char, state_index> transitions;
-		bool is_accepting = false;
+		uint64_t is_accepting = 0;
 		bool is_root = false;
 	};
 	std::map<dfa_state_set, state_index> dfa_state_indices;
@@ -340,17 +340,19 @@ auto reg2stm(lexical_grammar& lg) {
 	};
 	std::vector<equivalence_class> equivalence_classes_vec;
 	std::map<state_index, state_index> equivalence_classes;
+
 	// initial equivalence classes: accepting and non-accepting
-	equivalence_classes_vec.resize(2);
-	for(int i = 0; i < reduced_dfa_states.size(); i++) {
-		if(reduced_dfa_states[i].is_accepting) {
-			equivalence_classes_vec[0].states.insert(i);
-			equivalence_classes[i] = 0; // accepting class
-		} else {
-			equivalence_classes_vec[1].states.insert(i);
-			equivalence_classes[i] = 1; // non-accepting class
-		}
+	std::map<uint64_t, std::set<state_index>> accepting2eqc;
+	for (int i = 0; i < reduced_dfa_states.size(); i++) {
+		accepting2eqc[reduced_dfa_states[i].is_accepting].insert(i);
 	}
+	for (auto& [accepting, states] : accepting2eqc) {
+		for (auto& state : states) {
+			equivalence_classes[state] = equivalence_classes_vec.size();
+		}
+		equivalence_classes_vec.push_back({ states });
+	}
+
 
 	while (true) {
 		std::vector<equivalence_class> new_equivalence_classes;
@@ -397,7 +399,7 @@ auto reg2stm(lexical_grammar& lg) {
 				minimized_dfa_states.back().transitions[c] = equivalence_classes[next_state_idx];
 			}
 			if(state_index idx = equivalence_classes[s]; reduced_dfa_states[s].is_accepting) {
-				minimized_dfa_states.back().is_accepting = true;
+				minimized_dfa_states.back().is_accepting = reduced_dfa_states[s].is_accepting;
 			}
 			if(state_index idx = equivalence_classes[s]; reduced_dfa_states[s].is_root) {
 				minimized_dfa_states.back().is_root = true;
@@ -454,33 +456,74 @@ auto reg2stm(lexical_grammar& lg) {
 			return _char_map.data();
 		}
 		size_t size() {
-			return sizeof(compressed_transition) + _base.size() * sizeof(offset_t) + __default.size() * sizeof(state_t) + _accepting.size() * sizeof(result_t) + _next.size() * sizeof(state_t) + _check.size() * sizeof(state_t) + _char_map.size();
+			return _base.size() * sizeof(offset_t) + __default.size() * sizeof(state_t) + _accepting.size() * sizeof(result_t) + _next.size() * sizeof(state_t) + _check.size() * sizeof(state_t) + _char_map.size();
 		}
 	};
 	compressed_transition ct;
-	// calculate insertion order (states with more transitions first)
-	std::vector<size_t> insertion_order;
-	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
-		insertion_order.push_back(i);
-	}
-	std::sort(insertion_order.begin(), insertion_order.end(), [&](size_t a, size_t b) {
-		return minimized_dfa_states[a].transitions.size() > minimized_dfa_states[b].transitions.size();
-	});
 	// calculate char map
 	memset(ct.char_map(), 255, 255);
 	std::set<uint8_t> all_chars;
 	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
-		size_t state_idx = insertion_order[i];
-		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
+		for (auto& [c, _] : minimized_dfa_states[i].transitions) {
 			all_chars.insert(c);
 		}
 	}
+	// if characters always appear on transitions together, we can map them to the same character-class
+	std::array<std::set<unsigned char>, 256> appear_together;
+	for (auto c1 : all_chars) {
+		appear_together[c1].insert(c1);
+		for (auto c2 : all_chars) {
+			bool is_same = true;
+			for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
+				auto iter_c1 = minimized_dfa_states[i].transitions.find(c1);
+				auto iter_c2 = minimized_dfa_states[i].transitions.find(c2);
+				bool contained_c1 = iter_c1 != minimized_dfa_states[i].transitions.end();
+				bool contained_c2 = iter_c2 != minimized_dfa_states[i].transitions.end();
+				is_same &= (contained_c1 == contained_c2 && (!contained_c1 || iter_c1->second == iter_c2->second));
+				if (!is_same)break;
+			}
+			if (is_same) {
+				appear_together[c1].insert(c2);
+				appear_together[c2].insert(c1);
+			}
+		}
+	}
+	std::set<std::set<unsigned char>> character_classes;
+	for (auto& s : appear_together)character_classes.insert(s);
 	int char_map_idx = 0;
+
+	for (auto& cclass : character_classes) {
+		if (cclass.empty())continue;
+		for (unsigned char c : cclass) {
+			ct.char_map()[c] = char_map_idx;
+		}
+		char_map_idx++;
+	}
+	// calculate insertion order 
+	std::vector<size_t> insertion_order;
+	std::vector<std::set<unsigned char>> transition_set;
+	transition_set.resize(minimized_dfa_states.size());
+	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
+		insertion_order.push_back(i);
+		for (auto& [c, _] : minimized_dfa_states[i].transitions) {
+			transition_set[i].insert(ct.char_map()[c]);
+		}
+	}
+	std::sort(insertion_order.begin(), insertion_order.end(), [&](size_t a, size_t b) {
+		if (transition_set[a].empty() != transition_set[b].empty()) return transition_set[a].empty() < transition_set[b].empty();
+		if (transition_set[a].empty())return false;
+		auto la = *transition_set[a].begin();
+		auto lb = *transition_set[b].begin();
+		return la < lb;
+	});
+
+	/* naiive method: assign all used characters, maintain lexical ordering (because e.g. abc are often used together, so index space will be less fragmented)
 	std::vector<char> all_chars_vec(all_chars.begin(), all_chars.end());
 	std::ranges::sort(all_chars_vec);
 	for (char c : all_chars_vec) {
 		ct.char_map()[c] = char_map_idx++;
-	}
+	}*/
+	
 	/*for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		size_t state_idx = insertion_order[i];
 		for(auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
@@ -538,8 +581,8 @@ auto reg2stm(lexical_grammar& lg) {
 	ALEX_DEBUG_PRINTF("Compressed Transition Table:\n");
 	ALEX_DEBUG_PRINTF("Start State: %d\n", ct.start_state);
 	ALEX_DEBUG_PRINTF("Trap State: %d\n", ct.trap_state);
-	for(size_t i = 0; i < minimized_dfa_states.size(); i++) {
-		ALEX_DEBUG_PRINTF("State %zu: base=%d, default=%d, accepting=%s\n", i, ct.base()[i], ct._default()[i], ct.accepting()[i] ? "true": "false");
+	for(size_t i = 0; i < ct._base.size(); i++) {
+		ALEX_DEBUG_PRINTF("State %zu: base=%d, default=%d, accepting=%d\n", i, ct.base()[i], ct._default()[i], ct.accepting()[i]);
 	}
 	for(size_t i = 0; i < ct._next.size(); i++) {
 		ALEX_DEBUG_PRINTF("Index %zu: next=%d, check=%d\n", i, ct.next()[i], ct.check()[i]);
@@ -614,6 +657,7 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 		dst.token[dst.count] = accepting[current_state];
 		dst.src_buffer_index[dst.count] = i;
 		dst.count++;
+		ALEX_DEBUG_PRINTF("pushing token\n");
 	}
 }
 int main() {
@@ -625,16 +669,20 @@ int main() {
 		auto result = parse_regex("a(b|c)*d");
 		print_regex(result);
 		lexical_grammar lg;
-		lg.rules.push_back({ result, "TOKEN_ABC" });
-		reg2stm(lg);
+		lg.rules.push_back({ result, 0});
+		auto stm = reg2stm(lg);
+		printf("sizeof stm: %zu\n", stm.size());
 	}
 	{ // test2
+		enum TOKEN {
+			IF=1, THEN, ELSE, WS, STRING
+		};
 		lexical_grammar lg;
-		lg.rules.push_back({ parse_regex("if"), ""});
-		lg.rules.push_back({ parse_regex("then"), ""});
-		lg.rules.push_back({ parse_regex("else"), ""});
-		lg.rules.push_back({ parse_regex("( |\t|\n)+"), ""}); // accept all whitespace
-		lg.rules.push_back({ parse_regex("\"(a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z| )*\""), ""}); // string literal
+		lg.rules.push_back({ parse_regex("if"), IF });
+		lg.rules.push_back({ parse_regex("then"), THEN});
+		lg.rules.push_back({ parse_regex("else"), ELSE});
+		lg.rules.push_back({ parse_regex("( |\t|\n)+"), WS}); // accept all whitespace
+		lg.rules.push_back({ parse_regex("\"(a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z| )*\""), STRING}); // string literal
 		auto stm = reg2stm(lg);
 
 		std::string input = "if then else    \t\t  \"here we go\"";
@@ -642,11 +690,10 @@ int main() {
 			lex_buffer buf;
 			buf.count = 0;
 			process_stm(stm, input, buf);
-			continue;
-			printf("Processed %zu tokens\n", buf.count);
+			ALEX_DEBUG_PRINTF("Processed %zu tokens\n", buf.count);
 			int prev_idx = 0;
 			for (int i = 0; i < buf.count; ++i) {
-				std::cout << "token " << i << ": " << std::string_view(input.data() + prev_idx, buf.src_buffer_index[i] - prev_idx) << std::endl;
+				std::cout << "token " << i << ": " << buf.token[i] << " \"" << std::string_view(input.data() + prev_idx, buf.src_buffer_index[i] - prev_idx) << "\"" << std::endl;
 				prev_idx = buf.src_buffer_index[i];
 			}
 		}
