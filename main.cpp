@@ -1,4 +1,6 @@
 ﻿#include <vector>
+#include <sstream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <iostream>
@@ -14,7 +16,8 @@ struct regex {
 		CONCAT,
 		ALTERNATE,
 		KLEENE_STAR,
-		PLUS
+		PLUS,
+		OPTIONAL
 	} type;
 	char c; // for CHAR
 	std::vector<regex> children; // for CONCAT and ALTERNATE and KLEENE_STAR
@@ -78,6 +81,17 @@ regex parse_regex(const std::string& pattern) {
 					regex star_regex{ regex::KLEENE_STAR };
 					star_regex.children.push_back(std::move(ret.children.back()));
 					ret.children.back() = std::move(star_regex);
+				}
+				continue;
+			}
+			if(cur == '?') {
+				if(ret.children.empty()) {
+					// Error handling for invalid regex can be added here
+					throw std::runtime_error("Invalid regex: '?' cannot be the first character");
+				} else {
+					regex optional_regex{ regex::OPTIONAL };
+					optional_regex.children.push_back(std::move(ret.children.back()));
+					ret.children.back() = std::move(optional_regex);
 				}
 				continue;
 			}
@@ -197,6 +211,11 @@ auto reg2stm(lexical_grammar& lg) {
 				nfa_states[loop_end].edges.push_back({ end, 0 }); // epsilon transition to end
 				break;
 			}
+			case regex::OPTIONAL: {
+				nfa_states[start].edges.push_back({ end, 0 }); // epsilon transition to end
+				self(self, r.children[0], start, end);
+				break;
+			}
 		}
 	};
 	for(lexical_grammar::rule& r : lg.rules) {
@@ -292,6 +311,7 @@ auto reg2stm(lexical_grammar& lg) {
 		}
 	}
 	// print DFA states for debugging
+	/*
 	ALEX_DEBUG_PRINTF("DFA States:\n");
 	for(auto& [state_set, dfa_st] : dfa_state_map) {
 		ALEX_DEBUG_PRINTF("DFA State { ");
@@ -306,10 +326,10 @@ auto reg2stm(lexical_grammar& lg) {
 			}
 			ALEX_DEBUG_PRINTF("}\n");
 		}
-	}
+	}*/
 	// step 3: reduce DFA states to unique indices
 	struct reduced_dfa_state {
-		std::map<char, state_index> transitions;
+		std::map<unsigned char, state_index> transitions;
 		uint64_t is_accepting = 0;
 		bool is_root = false;
 	};
@@ -327,13 +347,13 @@ auto reg2stm(lexical_grammar& lg) {
 		}
 	}
 	// print reduced DFA states for debugging
-	ALEX_DEBUG_PRINTF("Reduced DFA States:\n");
+	/*ALEX_DEBUG_PRINTF("Reduced DFA States:\n");
 	for(auto i = 0; i < reduced_dfa_states.size(); i++) {
 		ALEX_DEBUG_PRINTF("Reduced DFA State %u%s%s:\n", i, reduced_dfa_states[i].is_accepting ? " (accepting)" : "", reduced_dfa_states[i].is_root ? " (root)" : "");
 		for(auto& [c, next_state_idx] : reduced_dfa_states[i].transitions) {
 			ALEX_DEBUG_PRINTF("  --'%c'--> State %u\n", c, next_state_idx);
 		}
-	}
+	}*/
 	// step 4: create equivalence classes for DFA minimization
 	struct equivalence_class {
 		std::set<state_index> states;
@@ -430,7 +450,7 @@ auto reg2stm(lexical_grammar& lg) {
 		std::vector<result_t> _accepting; // is state accepting
 		std::vector<state_t> _next; // next state to transition to from base + input
 		std::vector<state_t> _check; // next is only valid if check matches current state
-		std::array<uint8_t, 255> _char_map; // map input char to index in next/check
+		std::array<uint8_t, 256> _char_map; // map input char to index in next/check
 		auto states() {
 			return _base.size();
 		}
@@ -460,8 +480,11 @@ auto reg2stm(lexical_grammar& lg) {
 		}
 	};
 	compressed_transition ct;
+	ct._base.resize(minimized_dfa_states.size()+1,0);
+	ct.__default.resize(minimized_dfa_states.size()+1,0);
+	ct._accepting.resize(minimized_dfa_states.size()+1,0);
 	// calculate char map
-	memset(ct.char_map(), 255, 255);
+	memset(ct.char_map(), 255, ct._char_map.size());
 	std::set<uint8_t> all_chars;
 	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		for (auto& [c, _] : minimized_dfa_states[i].transitions) {
@@ -488,6 +511,8 @@ auto reg2stm(lexical_grammar& lg) {
 			}
 		}
 	}
+
+	// create character mapping form classes that always appear on transitions together
 	std::set<std::set<unsigned char>> character_classes;
 	for (auto& s : appear_together)character_classes.insert(s);
 	int char_map_idx = 0;
@@ -499,6 +524,169 @@ auto reg2stm(lexical_grammar& lg) {
 		}
 		char_map_idx++;
 	}
+	// rest of charecters are mapped to smallest available index
+	for (unsigned char c = 0;; c++) {
+		if (ct.char_map()[c] == 255)
+			ct.char_map()[c] = char_map_idx;
+		if (c == 255) break;
+	}
+	unsigned char max_input_char = char_map_idx;
+
+	// rewire transitions to use mapped chars, also insert trap state transitions
+	for (int i = 0; i < minimized_dfa_states.size(); ++i) {
+		std::map<unsigned char, state_index> new_transitions;
+		for (unsigned char c = 0; ; ++c) {
+			auto iter = minimized_dfa_states[i].transitions.find(c);
+			if (iter == minimized_dfa_states[i].transitions.end()) {
+				new_transitions[ct.char_map()[c]] = 0;
+			}
+			else {
+				new_transitions[ct.char_map()[c]] = iter->second + 1;
+			}
+			if (c == 255)break;
+		}
+		minimized_dfa_states[i].transitions = new_transitions;
+	}
+	minimized_dfa_states.insert(minimized_dfa_states.begin(), reduced_dfa_state());
+
+	// calculate default jump target, as the target with the most transitions to
+	for (int i = 1; i < minimized_dfa_states.size(); ++i) {
+		std::multiset<state_index> target_fq;
+		for (auto& [c, target] : minimized_dfa_states[i].transitions) {
+			target_fq.insert(target);
+		}
+		int max_count = 0;
+		state_index default_candidate = 0; // trap state
+		for (auto& val : target_fq) {
+			int count = target_fq.count(val);
+			if (count > max_count) {
+				max_count = count;
+				default_candidate = val;
+			}
+		}
+		for (unsigned char c = 0; ; ++c) {
+			if (minimized_dfa_states[i].transitions[c] == default_candidate) {
+				minimized_dfa_states[i].transitions.erase(c);
+			}
+			if (c == max_input_char) break;
+		}
+		ct._default()[i] = default_candidate;
+	}
+
+	// print transformed dfa
+
+	ALEX_DEBUG_PRINTF("Transformed DFA States:\n");
+	for(auto i = 0; i < minimized_dfa_states.size(); i++) {
+		ALEX_DEBUG_PRINTF("Transformed DFA State %u%s%s:\n", i, minimized_dfa_states[i].is_accepting ? " (accepting)" : "", minimized_dfa_states[i].is_root ? " (root)" : "");
+		for(auto& [c, next_state_idx] : minimized_dfa_states[i].transitions) {
+			ALEX_DEBUG_PRINTF("  --'%d'--> State %u\n", (int)c, next_state_idx);
+		}
+	}
+
+	// refine character mapping based on transition distribution
+	std::vector<unsigned char> identity_remap;
+	std::map<std::vector<unsigned char>, size_t> remap_scores;
+	// construct identity mapping
+	for (unsigned char c = 0; ; ++c) {
+		identity_remap.push_back(c);
+		if (c == max_input_char+1)break;
+	}
+	auto score_remap = [&](auto& remap) {
+		size_t score = 0;
+		// score is increased by 1 for each enclosed transition in transition table
+		std::vector<bool> used(max_input_char+2, false);
+		for (auto i = 0; i < minimized_dfa_states.size(); i++) {
+			used.assign(max_input_char + 2, false);
+			unsigned char start = max_input_char, end = 0;
+			if (minimized_dfa_states[i].transitions.empty())continue;
+			for (auto& [c, _] : minimized_dfa_states[i].transitions)
+			{
+				used[remap[c]] = true;
+				start = std::min(start, remap[c]);
+				end = std::max(end, remap[c]);
+			}
+			if (end < start)continue; // used if fully populated
+			score += std::count(used.begin() + start, used.begin() + end, false);
+		}
+		return score;
+	};
+	auto create_remap = [&](std::vector<unsigned char> remap, state_index idx) {
+
+		std::vector<unsigned char> used(max_input_char+2, 255);
+		for (unsigned char c = 0; ; ++c) {
+			if(minimized_dfa_states[idx].transitions.contains(c))
+				used[remap[c]] = c;
+			if (c == max_input_char)break;
+		}
+		// find start and end
+		int start = 0;
+		for (int i = 0; i < max_input_char; ++i) {
+			if (used[i] != 255) {
+				start = i;
+				break;
+			}
+		}
+		// progress start to first gap
+		while (start < max_input_char+2 && used[start] != 255)++start;
+
+		for (int cur = start + 1; cur < max_input_char+2; ++cur) {
+			if (used[cur] != 255) {
+				//swap cur and start
+				std::swap(remap[cur], remap[start]);
+				std::swap(used[cur], used[start]);
+				++start;
+			}
+		}
+
+		return remap;
+	};
+	auto apply_remap = [&](const std::vector<unsigned char>& remap) {
+		for (int i = 0; i <= 255; ++i) {
+			ct.char_map()[i] = remap[ct.char_map()[i]];
+		}
+		for (auto i = 0; i < minimized_dfa_states.size(); ++i) {
+			std::map<unsigned char, state_index> new_transitions;
+			for (auto& [c, state] : minimized_dfa_states[i].transitions) {
+				new_transitions[remap[c]] = state;
+			}
+			minimized_dfa_states[i].transitions = std::move(new_transitions);
+		}
+	};
+	size_t initial_score = score_remap(identity_remap);
+	remap_scores[identity_remap] = initial_score;
+	ALEX_DEBUG_PRINTF("remap score: %d\n", initial_score);
+	// for each state, construct a locally optimal remapping and score it
+	// afterwards select remapping with lowest score
+	// a score of 0, would produce an optimal mapping
+	// a score that is not 0, may still produce an optimal mapping
+
+	size_t best_score = initial_score;
+	std::vector<unsigned char> best_remap = identity_remap;
+	for (auto i = 0; i < minimized_dfa_states.size(); i++) {
+		auto remap = create_remap(identity_remap, i);
+		if (remap_scores.contains(remap))continue;
+		size_t score = score_remap(remap);
+		remap_scores[remap] = score;
+		if (score < best_score) {
+			best_score = score;
+			best_remap = remap;
+		}
+	}
+	// second pass
+	for (auto i = 0; i < minimized_dfa_states.size(); i++) {
+		auto remap = create_remap(best_remap, i);
+		if (remap_scores.contains(remap))continue;
+		size_t score = score_remap(remap);
+		remap_scores[remap] = score;
+		if (score < best_score) {
+			best_score = score;
+			best_remap = remap;
+		}
+	}
+
+	ALEX_DEBUG_PRINTF("optimized remap score: %d\n", best_score);
+	apply_remap(best_remap);
+
 	// calculate insertion order 
 	std::vector<size_t> insertion_order;
 	std::vector<std::set<unsigned char>> transition_set;
@@ -506,15 +694,23 @@ auto reg2stm(lexical_grammar& lg) {
 	for (size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		insertion_order.push_back(i);
 		for (auto& [c, _] : minimized_dfa_states[i].transitions) {
-			transition_set[i].insert(ct.char_map()[c]);
+			transition_set[i].insert(c);
 		}
 	}
+	 
 	std::sort(insertion_order.begin(), insertion_order.end(), [&](size_t a, size_t b) {
 		if (transition_set[a].empty() != transition_set[b].empty()) return transition_set[a].empty() < transition_set[b].empty();
 		if (transition_set[a].empty())return false;
-		auto la = *transition_set[a].begin();
-		auto lb = *transition_set[b].begin();
-		return la < lb;
+		auto ba = *transition_set[a].begin();
+		auto bb = *transition_set[b].begin();
+		auto ea = *std::prev(transition_set[a].end());
+		auto eb = *std::prev(transition_set[b].end());
+		auto sa = ea - ba;
+		auto sb = eb - bb;
+
+		//return ba < bb;
+		//return sa > sb;
+		return transition_set[a].size() > transition_set[b].size();
 	});
 
 	/* naiive method: assign all used characters, maintain lexical ordering (because e.g. abc are often used together, so index space will be less fragmented)
@@ -532,48 +728,47 @@ auto reg2stm(lexical_grammar& lg) {
 			}
 		}
 	}*/
-	ct._base.resize(minimized_dfa_states.size()+1,0);
-	ct.__default.resize(minimized_dfa_states.size()+1,0);
-	ct._accepting.resize(minimized_dfa_states.size()+1,0);
 	for(size_t i = 0; i < minimized_dfa_states.size(); i++) {
 		size_t state_idx = insertion_order[i];
-		size_t table_state_idx = state_idx + 1; // first state is trap state
 		// get smallest and largest input char
 		char smallest_c = 255;
 		char largest_c = 0;
 		if(minimized_dfa_states[state_idx].is_root) {
-			ct.start_state = table_state_idx;
+			ct.start_state = state_idx;
 		}
-		ct._accepting[table_state_idx] = minimized_dfa_states[state_idx].is_accepting;
+		ct._accepting[state_idx] = minimized_dfa_states[state_idx].is_accepting;
 		if (minimized_dfa_states[state_idx].transitions.empty()) {
-			ct._base[table_state_idx] = 0;
+			ct._base[state_idx] = 0;
 			continue;
 		}
 		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-			if (ct._char_map[c] < smallest_c) smallest_c = ct._char_map[c];
-			if (ct._char_map[c] > largest_c) largest_c = ct._char_map[c];
+			if (c < smallest_c) smallest_c = c;
+			if (c > largest_c) largest_c = c;
 		}
 		// brute force all possible bases to find one that fits
 		for (int base_candidate = 0; ; base_candidate++) {
 			bool fits = true;
+			// add necessary space in transition tables
+			// also need padding at the end such that max_base + max_char fit in transition table
+			// sucht that we can avoid a check during stm processing
+			while (base_candidate + max_input_char >= (int)ct._next.size()) {
+				ct._next.push_back(0); // invalid
+				ct._check.push_back(0); // invalid
+			}
 			for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-				while(base_candidate + ct._char_map[c] >= (int)ct._next.size()) {
-					ct._next.push_back(0); // invalid
-					ct._check.push_back(0); // invalid
-				}
-				if (ct._check[base_candidate + ct._char_map[c]] != 0) {
+				if (ct._check[base_candidate + c] != 0) {
 					fits = false;
 					break;
 				}
 			}
 			if(fits) {
-				ct._base[table_state_idx] = base_candidate;
+				ct._base[state_idx] = base_candidate;
 				break;
 			}
 		}
-		for (auto& [c, _] : minimized_dfa_states[state_idx].transitions) {
-			ct._next[ct._base[table_state_idx] + ct._char_map[c]] = minimized_dfa_states[state_idx].transitions[c]+1;
-			ct._check[ct._base[table_state_idx] + ct._char_map[c]] = table_state_idx;
+		for (auto& [c, dst_state] : minimized_dfa_states[state_idx].transitions) {
+			ct._next[ct._base[state_idx] + c] = dst_state;
+			ct._check[ct._base[state_idx] + c] = state_idx;
 		}
 	}
 
@@ -585,11 +780,13 @@ auto reg2stm(lexical_grammar& lg) {
 		ALEX_DEBUG_PRINTF("State %zu: base=%d, default=%d, accepting=%d\n", i, ct.base()[i], ct._default()[i], ct.accepting()[i]);
 	}
 	for(size_t i = 0; i < ct._next.size(); i++) {
-		ALEX_DEBUG_PRINTF("Index %zu: next=%d, check=%d\n", i, ct.next()[i], ct.check()[i]);
+		ALEX_DEBUG_PRINTF("Index %zu: next=%d, check=%d %s\n", i, ct.next()[i], ct.check()[i], ct.check()[i] == 0 ? "(empty)" : "");
 	}
 	for(size_t i = 0; i < ct._char_map.size(); i++) {
-		if (ct._char_map[i] == 255) continue;
-		ALEX_DEBUG_PRINTF("Char %c: mapped to %d\n", (char)i, ct.char_map()[i]);
+		if(std::isprint(i))
+			ALEX_DEBUG_PRINTF("Char '%c': mapped to %d\n", (char)i, ct.char_map()[i]);
+		else
+			ALEX_DEBUG_PRINTF("Char %d: mapped to %d\n", i, ct.char_map()[i]);
 	}
 
 
@@ -597,11 +794,13 @@ auto reg2stm(lexical_grammar& lg) {
 }
 struct lex_buffer {
 	uint16_t count = 0;
-	std::array<int, 128> token;
-	std::array<size_t, 128> src_buffer_index;
+	static constexpr auto N = 512;
+	std::array<int, N> token;
+	std::array<size_t, N> src_buffer_index;
+	uint64_t state, input_pos = 0;
 };
 void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
-	ZoneScopedS(2);
+	ZoneScoped;
 
 
 	auto S = stm.states();
@@ -619,17 +818,17 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 
 	uint64_t last_token_end = 0;
 	using state_t = std::decay_t<decltype(stm)>::state_t;
-	state_t current_state = stm.start_state;
+	state_t current_state = dst.state;
 	state_t next_state = current_state;
 	bool should_continue = true;
-	uint64_t i;
-	for(i = 0; should_continue & (i < input_size); i++) [[likely]] {
+	uint64_t i = dst.input_pos;
+	for(; should_continue & (i < input_size) & (dst.count < dst.token.size()); i++) [[likely]] {
 		uint8_t c = input_base[i];
 		uint8_t cm = char_map[c];
 		ALEX_DEBUG_PRINTF("State: '%d' ", current_state);
 		ALEX_DEBUG_PRINTF("Input char: '%c'\n", c);
 		auto index = base[current_state] + cm;
-		bool index_invalid = index >= T | (check[index] != current_state);
+		bool index_invalid = check[index] != current_state;
 		state_t candidates[2] = {
 			next[index],
 			_default[current_state]
@@ -650,15 +849,22 @@ void process_stm(auto& stm, const std::string& input, lex_buffer& dst) {
 			ALEX_DEBUG_PRINTF("pushing token\n");
 		}
 
-		should_continue = !(is_trap_state & !push_token & (dst.count < dst.token.max_size()));
+		should_continue = !(is_trap_state & !push_token);
 		current_state = next_state;
 	}
-	if (accepting[current_state]) {
-		dst.token[dst.count] = accepting[current_state];
-		dst.src_buffer_index[dst.count] = i;
-		dst.count++;
-		ALEX_DEBUG_PRINTF("pushing token\n");
+	dst.input_pos = i;
+	dst.state = current_state;
+}
+void process_stm_all(auto& stm, const std::string& input) {
+	ZoneScoped;
+	lex_buffer buf;
+	buf.state = stm.start_state;
+	while (buf.input_pos < input.size()) {
+		process_stm(stm, input, buf);
+		if (buf.count == 0)break;
+		buf.count = 0;
 	}
+
 }
 int main() {
 	{
@@ -675,17 +881,39 @@ int main() {
 	}
 	{ // test2
 		enum TOKEN {
-			IF=1, THEN, ELSE, WS, STRING
+			IF=1, THEN, ELSE, WS, STRING, COMMENT, IDENT, NUMBER
 		};
 		lexical_grammar lg;
+#define letter "(a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z)"
+#define whitespace "( |\t|\n)"
+#define non_zero_digit "(1|2|3|4|5|6|7|8|9)"
+#define digit "(0|1|2|3|4|5|6|7|8|9)"
 		lg.rules.push_back({ parse_regex("if"), IF });
 		lg.rules.push_back({ parse_regex("then"), THEN});
 		lg.rules.push_back({ parse_regex("else"), ELSE});
 		lg.rules.push_back({ parse_regex("( |\t|\n)+"), WS}); // accept all whitespace
-		lg.rules.push_back({ parse_regex("\"(a|b|c|d|e|f|g|h|i|j|k|l|m|n|o|p|q|r|s|t|u|v|w|x|y|z| )*\""), STRING}); // string literal
+		lg.rules.push_back({ parse_regex("\"(" digit "|" letter "|" whitespace ")*\""), STRING}); // string literal
+		lg.rules.push_back({ parse_regex(letter "(" letter "|" digit ")*"), IDENT}); 
+		lg.rules.push_back({ parse_regex(non_zero_digit "(" digit ")*(." digit "+(E" digit "+)?)?") , NUMBER });
+		lg.rules.push_back({ parse_regex("//(" letter "|" whitespace "|" digit ")*\n"), COMMENT}); 
+		lg.rules.push_back({ parse_regex("/\\*(" letter "|" digit "|" whitespace "|(\\*)+(" digit "|" letter "|" whitespace ")|/)*(\\*)+/"), COMMENT});
 		auto stm = reg2stm(lg);
+		printf("sizeof stm: %zu\n", stm.size());
+		{
 
-		std::string input = "if then else    \t\t  \"here we go\"";
+			std::ostringstream oss;
+			int oss_count = 0;
+			while (oss_count < 1000000) {
+				oss << "this is it ";
+				oss_count += 11;
+			}
+			std::string input = oss.str();
+			for (int i = 0; i < 1000; ++i) {
+				process_stm_all(stm, input);
+			}
+			return 0;
+		}
+		std::string input = "if then else    \t\t  \"here we go\"\nif x 1231.055 // check x\n/*multi line comment\n\n****/ifthenelse/*what*/is this";
 		for (int i = 0; i < 1000; ++i) {
 			lex_buffer buf;
 			buf.count = 0;
@@ -696,9 +924,9 @@ int main() {
 				std::cout << "token " << i << ": " << buf.token[i] << " \"" << std::string_view(input.data() + prev_idx, buf.src_buffer_index[i] - prev_idx) << "\"" << std::endl;
 				prev_idx = buf.src_buffer_index[i];
 			}
+			return 0;
 		}
 
-		printf("sizeof stm: %zu\n", stm.size());
 	}
 	return 0;
 }
