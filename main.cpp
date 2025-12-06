@@ -2,6 +2,7 @@
 #include "alex_simd.hpp"
 #include <tracy/tracy/Tracy.hpp>
 int main() {
+	using namespace alex;
 	{
 		ZoneScoped;
 		std::this_thread::sleep_for(std::chrono::seconds{ 1 });
@@ -38,22 +39,32 @@ int main() {
 
 			std::ostringstream oss;
 			int oss_count = 0;
+			int expected_output_tokens = 0;
 			while (oss_count < 1000000) {
 				oss << "this is it ";
 				oss_count += 11;
+				expected_output_tokens += 6;
 			}
 			std::string input = oss.str();
 			printf("input size %zu\n", input.size());
+			printf("expected tokens %zu\n", expected_output_tokens);
 			for (int i = 0; i < 1000; ++i) {
 				alex::simd::process_stm_all(stm, input);
 			}
+			TracyMessageL("Finished simd large input test");
+			for (int i = 0; i < 1000; ++i) {
+				alex::process_stm_all(stm, input);
+			}
+			TracyMessageL("Finished scalar large input test");
 			return 0;
 		}
 		std::string input = "if then else    \t\t  \"here we go\"\nif x 1231.055 // check x\n/*multi line comment\n\n****/ifthenelse/*what*/is this";
 		for (int i = 0; i < 1000; ++i) {
 			lex_buffer buf;
 			buf.count = 0;
-			process_stm(stm, input, buf);
+			buf.state = stm.state_start;
+			buf.input_pos = 0;
+			simd::process_stm(stm, input, buf);
 			ALEX_DEBUG_PRINTF("Processed %zu tokens\n", buf.count);
 			int prev_idx = 0;
 			for (int i = 0; i < buf.count; ++i) {

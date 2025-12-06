@@ -17,43 +17,14 @@ namespace alex {
 
 				namespace hn = hwy::HWY_NAMESPACE;
 
-				// assumes t1,t2 is aligned to max vector
-				// assumes memory buffer size is aligned to max vector
-				template <typename T1, typename T2 = T1>
-				HWY_ATTR_NO_MSAN void AddL(T1* HWY_RESTRICT t1, T2* HWY_RESTRICT t2, size_t size) {
-					ZoneScopedS(2);
-					// ZoneTextF("%d", size);
-					const hn::ScalableTag<T1> d1;
-					const hn::FixedTag<T2, MaxLanes(d1)> d2;
-					using V1 = hn::Vec<decltype(d1)>;
-					using V2 = hn::Vec<decltype(d2)>;
-					const auto N1 = hn::Lanes(d1);
-
-					size_t i = 0;
-					for (; i < size; i += N1) {
-						V1 t1_vals = hn::Load(d1, t1 + i);
-						V2 t2_vals = hn::Load(d2, t2 + i);
-						if constexpr (sizeof(T2) < sizeof(T1)) {
-							t1_vals += hn::PromoteTo(d1, t2_vals);
-						}
-						else {
-							t1_vals += t2_vals;
-						}
-						hn::Store(t1_vals, d1, t1 + i);
-					}
-
-					// for(; i < size; ++i) {
-					//    t1[i] = t1[i]+t2[i];
-					// }
-				}
 				template<typename stm_t>
 				void process_stm(const stm_t& stm, const std::string& input, lex_buffer& dst) {
-					ZoneScopedS(2);
 
-					const hn::ScalableTag<unsigned char> d1;
-					const hn::RebindToSigned<decltype(d1)> d2;
+					using STM = std::decay_t<stm_t>;
+
+					const hn::ScalableTag<int32_t> d1;
+					const hn::FixedTag<uint8_t, hn::MaxLanes(d1)> d2;
 					using V = hn::Vec<decltype(d1)>;
-					using VI = hn::Vec<decltype(d2)>;
 
 					auto S = stm.states();
 					auto T = stm.transitions();
@@ -76,71 +47,98 @@ namespace alex {
 					uint64_t i = dst.input_pos;
 
 					// vector loop
-					for (; (i < input_size - hn::Lanes(d1)); i++) {
-						V c = hn::LoadU(d1, (const unsigned char* __restrict)input_base);
-						V cmap = hn::LoadU(d1, char_map);
-						V cm = hn::TableLookupBytes(cmap, c);
-						uint8_t i_target = i + hn::Lanes(d1);
-						for (uint8_t off = 0; i < i_target; ++i, ++off) {
-							uint8_t cm_scalar = hn::ExtractLane(cm, off);
+					size_t input_end_vectorized = input_size - (input_size % hn::Lanes(d1));
+					for (; i < input_end_vectorized;) {
+						auto c8 = hn::LoadU(d2, (const unsigned char* __restrict)input_base+i);
+						V cm;
+						if constexpr (STM::config::has_input_map) {
+							auto c32 = hn::PromoteTo(d1, c8);
+							cm = hn::And(hn::Set(d1, 0xFF), hn::GatherOffset(d1, (const int*)char_map, c32));
+						}
+						for (uint8_t off = 0; off < hn::Lanes(d1); ++off) {
+							uint8_t cm_scalar;
+							if constexpr (STM::config::has_input_map) {
+								cm_scalar = hn::ExtractLane(cm, off);
+							}
+							else {
+								cm_scalar = hn::ExtractLane(c8, off);
+							}
+							process_again:
 							auto index = base[current_state] + cm_scalar;
-							bool index_invalid = check[index] != current_state;
-							if (index_invalid) next_state = _default[current_state];
-							else next_state = next[index];
+							if constexpr(STM::config::has_transition_check_default_table) {
+								bool index_invalid = check[index] != current_state;
+								if (index_invalid) next_state = _default[current_state];
+								else next_state = next[index];
+							}
+							else {
+								next_state = next[index];
+							}
 							bool is_trap_state = next_state == 0;
 
 							if (is_trap_state) {
-								next_state = stm.start_state;
 								if (accepting[current_state]) {
 									dst.token[dst.count] = accepting[current_state];
-									dst.src_buffer_index[dst.count++] = i;
-									--i;
+									dst.src_buffer_index[dst.count++] = i+off;
+									current_state = stm.state_start;
 									if (dst.count >= dst.token.size()) {
-										current_state = next_state;
-										break;
+										goto end;
 									}
+									goto process_again;
 									ALEX_DEBUG_PRINTF("pushing token %d\n", accepting[current_state]);
 								}
 								else {
 									current_state = 0;
-									break;
+									goto end;
 								}
 							}
 							current_state = next_state;
 						}
+						i += hn::Lanes(d1);
 					}
 					// scalar loop
 					for(; (i < input_size); i++) {
 						uint8_t c = input_base[i];
-						uint8_t cm = char_map[c];
+						uint8_t cm;
+						if constexpr(STM::config::has_input_map) {
+							cm = char_map[c];
+						}
+						else {
+							cm = c;
+						}
+						process_again2:
 						ALEX_DEBUG_PRINTF("State: '%d' ", current_state);
 						ALEX_DEBUG_PRINTF("Input char: '%c'\n", c);
 						auto index = base[current_state] + cm;
-						bool index_invalid = check[index] != current_state;
-						if (index_invalid) next_state = _default[current_state];
-						else next_state = next[index];
+						if constexpr (STM::config::has_transition_check_default_table) {
+							bool index_invalid = check[index] != current_state;
+							if (index_invalid) next_state = _default[current_state];
+							else next_state = next[index];
+						}
+						else {
+							next_state = next[index];
+						}
 						bool is_trap_state = next_state == 0;
 
 						if (is_trap_state) {
-							next_state = stm.start_state;
 							if (accepting[current_state]) {
 								dst.token[dst.count] = accepting[current_state];
 								dst.src_buffer_index[dst.count++] = i;
-								--i;
+								current_state = stm.state_start;
 								if (dst.count >= dst.token.size()) {
-									current_state = next_state;
-									break;
+									goto end;
 								}
+								goto process_again2;
 								ALEX_DEBUG_PRINTF("pushing token %d\n", accepting[current_state]);
 							}
 							else {
 								current_state = 0;
-								break;
+								goto end;
 							}
 						}
 
 						current_state = next_state;
 					}
+					end:
 					dst.input_pos = i;
 					dst.state = current_state;
 				}
@@ -161,14 +159,22 @@ namespace alex {
 
 		void process_stm_all(const auto& stm, const std::string& input) {
 			ZoneScoped;
+			auto start = std::chrono::steady_clock::now();
 			lex_buffer buf;
-			buf.state = stm.start_state;
+			buf.state = stm.state_start;
+			size_t output_tokens = 0;
 			while (buf.input_pos < input.size()) {
 				alex::simd::process_stm<decltype(stm)>(stm, input, buf);
 				if (buf.count == 0)break;
+				output_tokens += buf.count;
 				buf.count = 0;
 			}
 
+			auto delta_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+			TracyPlot("token input  per second", (double)input.size() / delta_seconds);
+			TracyPlot("token output per second", (double)output_tokens / delta_seconds);
+			TracyPlot("token input", (double)input.size());
+			TracyPlot("token output", (double)output_tokens );
 		}
 	}
 
