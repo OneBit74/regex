@@ -19,7 +19,7 @@ namespace alex {
 
 				template<typename stm_t>
 				void process_stm(const stm_t& stm, const std::string& input, lex_buffer& dst) {
-
+					ZoneScopedS(2);
 					using STM = std::decay_t<stm_t>;
 
 					const hn::ScalableTag<int32_t> d1;
@@ -41,106 +41,38 @@ namespace alex {
 
 					uint64_t last_token_end = 0;
 					using state_t = std::decay_t<decltype(stm)>::state_t;
-					state_t current_state = dst.state;
-					state_t next_state = current_state;
-					bool should_continue = true;
-					uint64_t i = dst.input_pos;
+					V current_state = hn::Set(d1, dst.state);
+					V current_input = hn::Set(d1, dst.input_pos);
 
+					
 					// vector loop
 					size_t input_end_vectorized = input_size - (input_size % hn::Lanes(d1));
-					for (; i < input_end_vectorized;) {
-						auto c8 = hn::LoadU(d2, (const unsigned char* __restrict)input_base+i);
+					for (int i = 500; i-->0;) {
+						auto c = hn::And(hn::Set(d1, 0xFF), hn::GatherOffset(d1, (const int*)input_base, current_input));
 						V cm;
 						if constexpr (STM::config::has_input_map) {
-							auto c32 = hn::PromoteTo(d1, c8);
-							cm = hn::And(hn::Set(d1, 0xFF), hn::GatherOffset(d1, (const int*)char_map, c32));
-						}
-						for (uint8_t off = 0; off < hn::Lanes(d1); ++off) {
-							uint8_t cm_scalar;
-							if constexpr (STM::config::has_input_map) {
-								cm_scalar = hn::ExtractLane(cm, off);
-							}
-							else {
-								cm_scalar = hn::ExtractLane(c8, off);
-							}
-							process_again:
-							auto index = base[current_state] + cm_scalar;
-							if constexpr(STM::config::has_transition_check_default_table) {
-								bool index_invalid = check[index] != current_state;
-								if (index_invalid) next_state = _default[current_state];
-								else next_state = next[index];
-							}
-							else {
-								next_state = next[index];
-							}
-							bool is_trap_state = next_state == 0;
-
-							if (is_trap_state) {
-								if (accepting[current_state]) {
-									dst.token[dst.count] = accepting[current_state];
-									dst.src_buffer_index[dst.count++] = i+off;
-									current_state = stm.state_start;
-									if (dst.count >= dst.token.size()) {
-										goto end;
-									}
-									goto process_again;
-									ALEX_DEBUG_PRINTF("pushing token %d\n", accepting[current_state]);
-								}
-								else {
-									current_state = 0;
-									goto end;
-								}
-							}
-							current_state = next_state;
-						}
-						i += hn::Lanes(d1);
-					}
-					// scalar loop
-					for(; (i < input_size); i++) {
-						uint8_t c = input_base[i];
-						uint8_t cm;
-						if constexpr(STM::config::has_input_map) {
-							cm = char_map[c];
+							cm = hn::And(hn::Set(d1, 0xFF), hn::GatherOffset(d1, (const int*)char_map, c));
 						}
 						else {
 							cm = c;
 						}
-						process_again2:
-						ALEX_DEBUG_PRINTF("State: '%d' ", current_state);
-						ALEX_DEBUG_PRINTF("Input char: '%c'\n", c);
-						auto index = base[current_state] + cm;
-						if constexpr (STM::config::has_transition_check_default_table) {
-							bool index_invalid = check[index] != current_state;
-							if (index_invalid) next_state = _default[current_state];
-							else next_state = next[index];
+						V index = hn::Add(hn::GatherIndex(d1, (const int*)base, current_state), cm);
+						V vcheck = hn::GatherIndex(d1, (const int*)check, index);
+						V next_state;
+						if constexpr(STM::config::has_transition_check_default_table) {
+							next_state = hn::IfThenElse(hn::Eq(vcheck, current_state),
+								hn::GatherIndex(d1, (const int*)next, index),
+								hn::GatherIndex(d1, (const int*)_default, current_state));
 						}
 						else {
-							next_state = next[index];
+							next_state = hn::GatherIndex(d1, (const int*)next, index);
 						}
-						bool is_trap_state = next_state == 0;
-
-						if (is_trap_state) {
-							if (accepting[current_state]) {
-								dst.token[dst.count] = accepting[current_state];
-								dst.src_buffer_index[dst.count++] = i;
-								current_state = stm.state_start;
-								if (dst.count >= dst.token.size()) {
-									goto end;
-								}
-								goto process_again2;
-								ALEX_DEBUG_PRINTF("pushing token %d\n", accepting[current_state]);
-							}
-							else {
-								current_state = 0;
-								goto end;
-							}
-						}
-
+						current_input = hn::Add(current_input, hn::Set(d1, 1));
 						current_state = next_state;
 					}
 					end:
-					dst.input_pos = i;
-					dst.state = current_state;
+					dst.input_pos = hn::GetLane(current_input);
+					dst.state = hn::GetLane(current_state);
 				}
 			} // namespace
 		} // namespace HWY_NAMESPACE

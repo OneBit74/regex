@@ -7,6 +7,25 @@ int main() {
 		ZoneScoped;
 		std::this_thread::sleep_for(std::chrono::seconds{ 1 });
 	}
+	{
+		enum TOKEN {
+			T1=1, T2, T3
+		};
+		lexical_grammar lg;
+		lg.rules.push_back({ parse_regex("(1|2)(0|1)*(E(0|1)(0|1))?"), T1 });
+		auto stm = reg2stm(lg);
+//		return 0;
+	}
+	{
+		enum TOKEN {
+			T1=1, T2, T3
+		};
+		lexical_grammar lg;
+		lg.rules.push_back({ parse_regex("a*b"), T1 });
+		lg.rules.push_back({ parse_regex("b*c"), T2 });
+		auto stm = reg2stm(lg);
+//		return 0;
+	}
 	{ // test1
 		auto result = parse_regex("a(b|c)*d");
 		print_regex(result);

@@ -1,6 +1,8 @@
 ﻿#pragma once
 #include <vector>
+#include <random>
 #include <sstream>
+#include <fstream>
 #include <limits>
 #include <stdexcept>
 #include <string>
@@ -159,6 +161,8 @@ struct dfa_state {
 	std::map<unsigned char, dfa_edge> transitions;
 	uint64_t accepting_token = 0;
 	bool is_root = false;
+	bool is_initial = false;
+	std::set<uint64_t> nfa_states;
 };
 
 struct nfa_edge {
@@ -260,19 +264,22 @@ std::vector<nfa_state> make_nfa(lexical_grammar& lg) {
 	return nfa_states;
 }
 
-std::vector<dfa_state> make_dfa_from_nfa(const std::vector<nfa_state>& nfa_states) {
+std::vector<dfa_state> make_dfa_from_nfa(const std::vector<nfa_state>& nfa_states, bool ridfa=false) {
 	using state_index = uint64_t;
 	using dfa_state_set = std::vector<state_index>;
 	struct dfa_state_set_state {
 		std::map<unsigned char, dfa_state_set> transitions;
 		uint64_t accepting_token = 0;
 		bool is_root = false;
+		bool is_initial = false;
 	};
-	std::set<dfa_state_set> dfa_states;
-	std::map<dfa_state_set, dfa_state_set_state> dfa_state_map;
+	struct dfa {
+		std::set<dfa_state_set> dfa_states;
+		std::map<dfa_state_set, dfa_state_set_state> dfa_state_map;
+	};
 	// find initial DFA state
 	// epsilon closure of NFA state 0
-	auto epsilon_closure = [&](const dfa_state_set& states)->dfa_state_set {
+	auto epsilon_closure = [&nfa_states](const dfa_state_set& states)->dfa_state_set {
 		dfa_state_set closure = states;
 		std::set<state_index> visited(states.begin(), states.end());
 		std::vector<state_index> stack(states.begin(), states.end());
@@ -289,49 +296,132 @@ std::vector<dfa_state> make_dfa_from_nfa(const std::vector<nfa_state>& nfa_state
 		}
 		return closure;
 	};
-	dfa_state_set initial_dfa_state = epsilon_closure({ 0 });
-	dfa_state_map[initial_dfa_state].is_root = true;
-	std::vector<dfa_state_set> dfa_state_queue;
-	dfa_state_queue.push_back(initial_dfa_state);
-	while(!dfa_state_queue.empty()) {
-		dfa_state_set curr_dfa_state = dfa_state_queue.back();
-		dfa_state_queue.pop_back();
-		if (dfa_states.contains(curr_dfa_state)) {
-			continue; // already processed
-		}
-		dfa_states.insert(curr_dfa_state);
-		// check if current DFA state is accepting
-		for(state_index nfa_state_idx : curr_dfa_state) {
-			if(nfa_states[nfa_state_idx].accepting_token) {
-				dfa_state_map[curr_dfa_state].accepting_token = nfa_states[nfa_state_idx].accepting_token;
-				break;
+
+	auto powerset = [&](dfa a, std::vector<dfa_state_set> queue) -> dfa {
+		auto& [dfa_states, dfa_state_map] = a;
+		while(!queue.empty()) {
+			dfa_state_set curr_dfa_state = queue.back();
+			queue.pop_back();
+			if (dfa_states.contains(curr_dfa_state)) {
+				continue; // already processed
 			}
-		}
-		// find all possible transitions from curr_dfa_state
-		std::set<char> transition_chars;
-		for(state_index nfa_state_idx : curr_dfa_state) {
-			for(const auto& e : nfa_states[nfa_state_idx].edges) {
-				if(e.via_char != 0) {
-					transition_chars.insert(e.via_char);
+			dfa_states.insert(curr_dfa_state);
+			// check if current DFA state is accepting
+			for(state_index nfa_state_idx : curr_dfa_state) {
+				if(nfa_states[nfa_state_idx].accepting_token) {
+					dfa_state_map[curr_dfa_state].accepting_token = nfa_states[nfa_state_idx].accepting_token;
+					break;
 				}
 			}
-		}
-		for(char c : transition_chars) {
-			dfa_state_set next_nfa_states;
+			// find all possible transitions from curr_dfa_state
+			std::set<char> transition_chars;
 			for(state_index nfa_state_idx : curr_dfa_state) {
 				for(const auto& e : nfa_states[nfa_state_idx].edges) {
-					if(e.via_char == c) {
-						next_nfa_states.push_back(e.to_state);
+					if(e.via_char != 0) {
+						transition_chars.insert(e.via_char);
 					}
 				}
 			}
-			next_nfa_states = epsilon_closure(next_nfa_states);
-			dfa_state_map[curr_dfa_state].transitions[c] = next_nfa_states;
-			if (dfa_states.find(next_nfa_states) == dfa_states.end()) {
-				dfa_state_queue.push_back(next_nfa_states);
+			for(char c : transition_chars) {
+				dfa_state_set next_nfa_states;
+				for(state_index nfa_state_idx : curr_dfa_state) {
+					for(const auto& e : nfa_states[nfa_state_idx].edges) {
+						if(e.via_char == c) {
+							next_nfa_states.push_back(e.to_state);
+						}
+					}
+				}
+				next_nfa_states = epsilon_closure(next_nfa_states);
+				dfa_state_map[curr_dfa_state].transitions[c] = next_nfa_states;
+				if (dfa_states.find(next_nfa_states) == dfa_states.end()) {
+					queue.push_back(next_nfa_states);
+				}
 			}
 		}
+		return a;
+	};
+	dfa initial_dfa;
+
+	dfa_state_set initial_dfa_state = epsilon_closure({ 0 });
+	initial_dfa.dfa_state_map[initial_dfa_state].is_root = true;
+	initial_dfa.dfa_state_map[initial_dfa_state].is_initial = true;
+	std::vector<dfa_state_set> dfa_state_queue;
+	dfa_state_queue.push_back(initial_dfa_state);
+
+	initial_dfa = powerset(initial_dfa, {initial_dfa_state});
+	std::map<state_index, dfa_state_set> final_nfa_partitioning;
+	if (ridfa) {
+		std::vector<dfa_state_set> nfa_partitioning;
+		dfa_state_set initial_nfa_partition;
+		for(size_t i = 0; i < nfa_states.size(); ++i) {
+			initial_nfa_partition.push_back(i);
+		}
+		nfa_partitioning.push_back(initial_nfa_partition);
+		bool partitioning_changed = true;
+		dfa intermediate;
+		auto reduce_epartitions = [](std::vector<dfa_state_set> epartitions_vec) -> std::vector<dfa_state_set> {
+			// if an epartition is fully contained inside another, it can be removed
+			for (int i = 0; i < epartitions_vec.size(); ++i) {
+				for (int k = i + 1; k < epartitions_vec.size(); ++k) {
+					dfa_state_set intersection;
+					std::ranges::set_intersection(epartitions_vec[i], epartitions_vec[k], std::back_inserter(intersection));
+					if (intersection == epartitions_vec[i]) {
+						// i is contained in k, so we remove i
+						std::swap(epartitions_vec[i], epartitions_vec.back());
+						epartitions_vec.pop_back();
+						--i;
+						break;
+					}
+				}
+			}
+			return epartitions_vec;
+		};
+		std::vector<dfa_state_set> epartitions_vec;
+		while (partitioning_changed) {
+			partitioning_changed = false;
+			std::set<dfa_state_set> epartitions;
+			for (auto& partition : nfa_partitioning) {
+				epartitions.insert(epsilon_closure(partition));
+			}
+			epartitions_vec = std::vector<dfa_state_set>(std::begin(epartitions), std::end(epartitions));
+			for (auto& part : epartitions_vec) {
+				std::ranges::sort(part);
+			}
+			epartitions_vec = reduce_epartitions(epartitions_vec);
+			intermediate = powerset(initial_dfa, epartitions_vec);
+			
+			for (dfa_state_set sstate : intermediate.dfa_states) {
+				std::ranges::sort(sstate);
+				// check for each substate if its partition is fully contained
+				// otherwise split the partition in (old_partition ∩ sstate) and (old_partition \ sstate)
+				for (int i = 0; i < nfa_partitioning.size(); ++i) {
+					dfa_state_set& old_partition = nfa_partitioning[i];
+					dfa_state_set intersection;
+					dfa_state_set difference;
+					std::ranges::set_intersection(old_partition, sstate, std::back_inserter(intersection));
+					std::ranges::set_difference(old_partition, sstate, std::back_inserter(difference));
+					if (intersection == old_partition || difference == old_partition) continue;
+					partitioning_changed = true;
+					nfa_partitioning[i] = intersection;
+					nfa_partitioning.push_back(difference);
+				}
+			}
+		}
+		for (dfa_state_set& epartition : epartitions_vec) {
+			intermediate.dfa_state_map[epartition].is_initial = true;
+			for (auto nfa_state : epartition) {
+				final_nfa_partitioning[nfa_state] = epartition;
+			}
+		}
+		initial_dfa = intermediate;
+	} else {
+		// since we did not include NFA states as initial states
+		// every DFA state is an initial state from speculative parsing perspective
+		for (auto& state : initial_dfa.dfa_states) {
+			initial_dfa.dfa_state_map[state].is_initial = true; 
+		}
 	}
+	auto& [dfa_states, dfa_state_map] = initial_dfa;
 	// print DFA states for debugging
 	/*
 	ALEX_DEBUG_PRINTF("DFA States:\n");
@@ -358,7 +448,12 @@ std::vector<dfa_state> make_dfa_from_nfa(const std::vector<nfa_state>& nfa_state
 	std::vector<dfa_state> reduced_dfa_states;
 	// create transitions from dfa_state_map
 	for (const auto& state_set : dfa_states) {
-		reduced_dfa_states.push_back(dfa_state{ {}, dfa_state_map[state_set].accepting_token, dfa_state_map[state_set].is_root});
+		reduced_dfa_states.push_back(dfa_state{ {}, dfa_state_map[state_set].accepting_token, dfa_state_map[state_set].is_root, dfa_state_map[state_set].is_initial});
+		for (size_t nfa_state : state_set) {
+			auto iter = final_nfa_partitioning.find(nfa_state);
+			if (iter == std::end(final_nfa_partitioning)) continue;
+			reduced_dfa_states.back().nfa_states.insert(dfa_state_indices[iter->second]);
+		}
 		for (auto& [c, next_state_set] : dfa_state_map[state_set].transitions) {
 			reduced_dfa_states.back().transitions[c] = { dfa_state_indices[next_state_set] };
 		}
@@ -394,9 +489,12 @@ std::vector<dfa_state> make_minimized_dfa(std::vector<dfa_state>& dfa_states) {
 			std::map<std::map<char, state_index>, std::set<state_index>> partition_map;
 			for (auto& state : eq_class.states) {
 				std::map<char, state_index> transition_signature;
-				for (char c = 0; c < 127; c++) {
+				for (unsigned char c = 0; ; c++) {
 					if (dfa_states[state].transitions.count(c)) {
 						transition_signature[c] = equivalence_classes[dfa_states[state].transitions[c].to_state];
+					}
+					if (c == 255) {
+						break;
 					}
 				}
 				partition_map[transition_signature].insert(state);
@@ -425,19 +523,37 @@ std::vector<dfa_state> make_minimized_dfa(std::vector<dfa_state>& dfa_states) {
 	//build minimized DFA
 	std::vector<dfa_state> minimized_dfa_states;
 	for (const auto& eq_class : equivalence_classes_vec) {
-		minimized_dfa_states.push_back({ {}, false });
+		minimized_dfa_states.push_back({ {}, false, false });
 		for (auto s : eq_class.states) {
 			for (auto& [c, next_state_idx] : dfa_states[s].transitions) {
 				minimized_dfa_states.back().transitions[c].to_state = equivalence_classes[next_state_idx.to_state];
 			}
 			minimized_dfa_states.back().accepting_token = dfa_states[s].accepting_token;
-			minimized_dfa_states.back().is_root = dfa_states[s].is_root;
+			minimized_dfa_states.back().is_root |= dfa_states[s].is_root;
+			minimized_dfa_states.back().is_initial |= dfa_states[s].is_initial;
+			for (size_t nfa_state : dfa_states[s].nfa_states) {
+				if (dfa_states[nfa_state].is_initial) {
+					minimized_dfa_states.back().nfa_states.insert(equivalence_classes[nfa_state]);
+				}
+			}
 		}
 	}
 	//print minimized DFA states for debugging
 	ALEX_DEBUG_PRINTF("Minimized DFA States:\n");
 	for(auto i = 0; i < minimized_dfa_states.size(); i++) {
-		ALEX_DEBUG_PRINTF("Minimized DFA State %u%s%s:\n", i, minimized_dfa_states[i].accepting_token ? " (accepting)" : "", minimized_dfa_states[i].is_root ? " (root)" : "");
+		std::ostringstream nfa_states_ss;
+		nfa_states_ss << "{";
+		for(size_t nfa_state : minimized_dfa_states[i].nfa_states) {
+			nfa_states_ss << nfa_state << " ";
+		}
+		nfa_states_ss << "}";
+		std::string nfa_states_str = nfa_states_ss.str();
+		std::ostringstream accepting_tokens_ss;
+		if(minimized_dfa_states[i].accepting_token) {
+			accepting_tokens_ss << "(accepting " << minimized_dfa_states[i].accepting_token << ")";
+		}
+		std::string accepting_tokens_str = accepting_tokens_ss.str();
+		ALEX_DEBUG_PRINTF("Minimized DFA State %u%s%s%s:\n", i, minimized_dfa_states[i].accepting_token ? accepting_tokens_str.c_str() : "", minimized_dfa_states[i].is_root ? " (root)" : "", minimized_dfa_states[i].is_initial ? " (initial)" : nfa_states_str.c_str());
 		for(auto& [c, next_state_idx] : minimized_dfa_states[i].transitions) {
 			ALEX_DEBUG_PRINTF("  --'%c'--> State %u %u\n", c, next_state_idx.to_state, next_state_idx.pushing_token);
 		}
@@ -509,6 +625,9 @@ void make_dfa_fully_connected_by_insert_state_trap(auto& dfa_states, const auto&
 				dfa_states[i].transitions[c].to_state++; // shift by 1 to account for trapstate at index 0
 			}
 		}
+		std::set<uint64_t> new_nfa_states;
+		std::ranges::transform(dfa_states[i].nfa_states, std::inserter(new_nfa_states, std::end(new_nfa_states)), [](auto s) { return s + 1; });
+		dfa_states[i].nfa_states = new_nfa_states;
 	}
 	dfa_states.insert(dfa_states.begin(), dfa_state());
 }
@@ -672,9 +791,14 @@ concept stm_config = requires(T t) {
 template<stm_config config_a>
 struct compressed_transition {
 	using config = config_a;
+	/*
 	using offset_t = uint16_t;
 	using state_t = uint8_t;
 	using result_t = uint8_t;
+	*/
+	using offset_t = int32_t;
+	using state_t = int32_t;
+	using result_t = int32_t;
 	state_t state_trap = 0; // stays 0
 	state_t state_start = 1;
 
@@ -689,6 +813,7 @@ struct compressed_transition {
 	std::vector<result_t> transition_accepting; // if != 0, transition pushes token
 
 	std::array<uint8_t, 256> input_map; // map input char to index in next/check
+	std::array<std::vector<state_t>, 256> reverse_lookup; // for speculative execution: reverse_lookup[input[chunk_start-1]] -> possible initial states
 	auto states() const {
 		return state_base.size();
 	}
@@ -738,9 +863,115 @@ struct compressed_transition {
 // Convert regex patterns in lexical grammar to state machine
 auto reg2stm_with_config(stm_config auto config, lexical_grammar& lg) {
 	ZoneScoped;
+	bool ridfa = true;
 	std::vector<nfa_state> nfa_states = make_nfa(lg);
-	std::vector<dfa_state> dfa_states = make_dfa_from_nfa(nfa_states);
+	std::vector<dfa_state> dfa_states = make_dfa_from_nfa(nfa_states,ridfa);
 	std::vector<dfa_state> minimized_dfa_states = make_minimized_dfa(dfa_states);
+
+	std::ofstream dotfile("dfa.dot");
+	/*dotfile << "digraph NFA {\n";
+	dotfile << "start -> 0;\n";
+	for (int i = 0; i < nfa_states.size(); ++i) {
+		auto& nfa_state = nfa_states[i];
+		if(nfa_state.accepting_token) {
+			dotfile << "  " << i << " [shape=doublecircle,label=\""+std::to_string(nfa_state.accepting_token)+"\", color=green];\n";
+		}
+		else {
+			dotfile << "  " << i << " [shape=circle];\n";
+		}
+		dotfile << "  " << i;
+		for(auto& edge : nfa_state.edges) {
+			if (edge.via_char == 0) {
+				dotfile << "  " << i << " -> " << edge.to_state << " [label=\"ε\"];\n";
+			}
+			else {
+				std::string c;
+				switch(edge.via_char) {
+					case '\\': c = "\\\\"; break;
+					case '\"': c = "\\\""; break;
+					case '\n': c = "\\n"; break;
+					case '\r': c = "\\r"; break;
+					case '\t': c = "\\t"; break;
+					case ' ': c = "space"; break;
+					default:
+						if(std::isprint(edge.via_char)) {
+							c = edge.via_char;
+						}
+						else {
+							c = std::to_string((int)edge.via_char);
+						}
+						break;
+				}
+				dotfile << "  " << i << " -> " << edge.to_state << " [label=\"" << c << "\"];\n";
+			}
+		}
+
+	}
+	dotfile << "}\n";
+	dotfile.flush();
+	dotfile.close();*/
+	dotfile << "digraph DFA {\n";
+	dotfile << "scale=3.0;\n";
+	for(int i = 0; i < minimized_dfa_states.size(); ++i) {
+		auto& dfa_state = minimized_dfa_states[i];
+		std::string shape = "circle";
+		std::string color = "black";
+		std::string nodelabel = "";
+		nodelabel = std::to_string(i) + (dfa_state.is_initial ? "*" : "");
+		if(dfa_state.accepting_token) {
+			color = "green";
+			shape = "doublecircle";
+			nodelabel += " " + std::to_string(dfa_state.accepting_token);
+		}
+		nodelabel += "\n{";
+		for (uint64_t nfa_state : dfa_state.nfa_states) {
+			nodelabel += std::to_string(nfa_state) + ", ";
+		}
+		nodelabel += "}";
+
+		dotfile << "  " << i << " [shape=" << shape << ", label=\"" << nodelabel << "\", color=" << color << "];\n";
+		std::map<uint64_t, std::set<char>> transitions_grouped;
+		for (auto& [c, edge] : dfa_state.transitions) {
+			transitions_grouped[edge.to_state].insert(c);
+		}
+		for (auto& [to_state, chars] : transitions_grouped) {
+			std::ostringstream clabel_ss;
+			for (auto c : chars) {
+				std::string clabel;
+				switch (c) {
+				case '\\': clabel = "\\\\\\\\"; break;
+				case '\"': clabel = "\\\\\\\""; break;
+				case '\n': clabel = "\\\\n"; break;
+				case '\r': clabel = "\\\\r"; break;
+				case '\t': clabel = "\\\\t"; break;
+				case ' ': clabel = "space"; break;
+				default:
+					if (std::isprint(c)) {
+						clabel = c;
+					}
+					else {
+						clabel = std::to_string((int)c);
+					}
+					break;
+				}
+				clabel_ss << clabel << ",";
+			}
+			std::string clabel = clabel_ss.str();
+			dotfile << "  " << i << " -> " << to_state << " [label=\"" << clabel << "\"];\n";
+		}
+	}
+	dotfile << "}\n";
+	dotfile.flush();
+	dotfile.close();
+
+	size_t count_initial_states = 0;
+	for(auto& state : minimized_dfa_states) {
+		if(state.is_initial) {
+			count_initial_states++;
+		}
+	}
+	ALEX_DEBUG_PRINTF("DFA has %zu states\n", minimized_dfa_states.size());
+	ALEX_DEBUG_PRINTF("DFA has %zu initial states for speculative parsing\n", count_initial_states);
 	using state_index = uint32_t;
 	compressed_transition<std::decay_t<decltype(config)>> ct;
 
@@ -767,6 +998,7 @@ auto reg2stm_with_config(stm_config auto config, lexical_grammar& lg) {
 		minimized_dfa_states = make_minimized_dfa(minimized_dfa_states); // minimize again after adding transitions
 	}
 
+
 	if (config.has_transition_check_default_table) {
 		// needs fully connected dfa for default calculation
 		std::vector<dfa_edge> defaults = choose_transition_defaults(minimized_dfa_states, alphabet);
@@ -781,6 +1013,109 @@ auto reg2stm_with_config(stm_config auto config, lexical_grammar& lg) {
 		optimize_character_map(minimized_dfa_states, ct.input_map); // maintains alphabet
 	}
 
+	std::map<char, char> reverse_alphabet;
+	for(auto c : alphabet) {
+		char alpha = 0;
+		while (true) {
+			if (ct.input_map[alpha] == c)break;
+			if (alpha == 255)break;
+			alpha++;
+		}
+		reverse_alphabet[c] = alpha;
+	}
+
+	// compute reverse lookup table for speculative parsing
+	for (auto c : alphabet) {
+		std::set<size_t> candidates_nfa;
+		std::set<size_t> candidates_dfa;
+		std::set<size_t> candidates;
+			for(auto i = 0; i < minimized_dfa_states.size(); i++) {
+				auto iter = minimized_dfa_states[i].transitions.find(c);
+				if (iter != minimized_dfa_states[i].transitions.end()) {
+					auto& nfa_states = minimized_dfa_states[iter->second.to_state].nfa_states;
+					candidates_nfa.insert(std::begin(nfa_states), std::end(nfa_states));
+					candidates_dfa.insert(iter->second.to_state);
+				}
+				else {
+					if (config.has_transition_check_default_table) {
+						auto& nfa_states = minimized_dfa_states[ct.state_default[i]].nfa_states;
+						candidates_nfa.insert(std::begin(nfa_states), std::end(nfa_states));
+						candidates_dfa.insert(ct.state_default[i]);
+					}
+				}
+			}
+		if (ridfa) {
+			if(candidates_dfa.size() < candidates_nfa.size()) {
+				candidates = candidates_dfa;
+			}
+			else {
+				candidates = candidates_nfa;
+			}
+		}
+		else {
+			candidates = candidates_dfa;
+		}
+		candidates.erase(0); // remove trap state, because it is not a valid initial state
+		ct.reverse_lookup[c] = std::decay_t<decltype(ct.reverse_lookup)>::value_type(candidates.begin(), candidates.end());
+
+		char alpha = 0;
+		while (true) {
+			if (ct.input_map[alpha] == c)break;
+			if (alpha == 255)break;
+			alpha++;
+		}
+		// print reverse lookup for debugging
+		ALEX_DEBUG_PRINTF("Reverse Lookup for input '%d'", (int)c);
+		if(std::isprint(alpha)) {
+			ALEX_DEBUG_PRINTF("char '%c' ", alpha);
+		}
+		ALEX_DEBUG_PRINTF(": { ");
+		for(auto s : ct.reverse_lookup[c]) {
+			ALEX_DEBUG_PRINTF("%u ", s);
+		}
+		ALEX_DEBUG_PRINTF("}\n");
+		std::set<std::string> result;
+		auto traverse = [&](auto self, std::vector<char>& stack, state_index si) {
+			if (stack.size() == 5 || si == 0 || result.size() > 100) {
+				if (si == 0) {
+					result.insert(std::string{ std::string_view(stack.data(), stack.size()-1) });
+				}
+				else {
+					result.insert(std::string{ std::string_view(stack.data(), stack.size()) });
+				}
+				return;
+			}
+			for (auto c : alphabet) {
+				if(minimized_dfa_states[si].transitions.contains(c)) {
+					stack.push_back(reverse_alphabet[c]);
+					self(self, stack, minimized_dfa_states[si].transitions[c].to_state);
+					stack.pop_back();
+				}
+				else {
+					if (config.has_transition_check_default_table) {
+						stack.push_back(reverse_alphabet[c]);
+						self(self, stack, ct.state_default[si]);
+						stack.pop_back();
+					}
+				}
+			}
+		};
+		result.erase("");
+		std::random_device rd;
+		std::mt19937 g(rd());
+
+		for (state_index candidate : candidates) {
+			std::vector<char> stack;
+			traverse(traverse, stack, candidate);
+			std::vector<std::string > result_vec(result.begin(), result.end());
+			std::ranges::shuffle(result_vec, g);
+			for(int i = 0; i < std::min((size_t)5, result_vec.size()); i++) {
+				ALEX_DEBUG_PRINTF("  Example string following state %d: \"%s\"\n", candidate, result_vec[i].c_str());
+			}
+			result.clear();
+		}
+	}
+
 	ct.state_base.resize(minimized_dfa_states.size(),0);
 	ct.state_accepting.resize(minimized_dfa_states.size(),0);
 
@@ -789,9 +1124,9 @@ auto reg2stm_with_config(stm_config auto config, lexical_grammar& lg) {
 
 	ALEX_DEBUG_PRINTF("Transformed DFA States:\n");
 	for(auto i = 0; i < minimized_dfa_states.size(); i++) {
-		ALEX_DEBUG_PRINTF("Transformed DFA State %u%s%s:\n", i, minimized_dfa_states[i].accepting_token ? " (accepting)" : "", minimized_dfa_states[i].is_root ? " (root)" : "");
+		ALEX_DEBUG_PRINTF("Transformed DFA State %zu%s%s:\n", i, minimized_dfa_states[i].accepting_token ? " (accepting)" : "", minimized_dfa_states[i].is_root ? " (root)" : "");
 		for(auto& [c, next_state_idx] : minimized_dfa_states[i].transitions) {
-			ALEX_DEBUG_PRINTF("  --'%d'--> State %u\n", (int)c, next_state_idx);
+			ALEX_DEBUG_PRINTF("  --'%d'--> State %zu\n", (int)c, next_state_idx.to_state);
 		}
 	}
 
